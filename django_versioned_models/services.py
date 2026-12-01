@@ -1,6 +1,6 @@
 """
 Core services — every release operation the management commands run, plus auto-discovery:
-create, approve, lock, unlock, deploy, deprecate, rename and delete.
+create, approve, lock, unlock, deploy, deprecate, rename, delete and delete inactive rows.
 
 The commands only parse arguments, confirm with the user and print; the rules live here, so they
 apply the same way from code, an API view or the shell.
@@ -10,12 +10,14 @@ from itertools import batched
 from typing import Any
 
 from django.apps import apps
+from django.core.exceptions import ValidationError
 from django.db import IntegrityError, connections, router, transaction
 from django.db.models import F, ManyToManyField, Model, ProtectedError, RestrictedError
 
 from django_versioned_models.mixins import (
     DataStatus,
     VersionedModel,
+    _plain_m2m_fields,
     _versioned_fks,
     allow_release_deletion,
     building_release,
@@ -550,6 +552,85 @@ def _delete_release(version: str) -> dict[str, int]:
 def _merge_counts(total: dict[str, int], counts: dict[str, int]) -> None:
     for label, count in counts.items():
         total[label] = total.get(label, 0) + count
+
+
+def delete_inactive_rows(version: str, dry_run: bool = False) -> dict[str, int]:
+    """
+    Permanently delete every inactive (soft-deleted) versioned row of an unlocked release.
+
+    Refused while an active row of the release still points to an inactive one (FK, one-to-one or
+    many-to-many): deleting the target would clear, rewrite or CASCADE-delete that active row.
+    Rows are deleted children-first (reverse FK order), like delete_release.
+
+    Args:
+        version: Version string of the release to clean up.
+        dry_run: Validate and report what would be deleted, without deleting anything.
+
+    Returns:
+        Deleted (or, with dry_run, to-be-deleted) object counts per model label. A real delete also
+        counts non-versioned objects removed by CASCADE (e.g. many-to-many links).
+
+    Raises:
+        ValueError: if the release does not exist, is locked or deployed, an active row points to an
+            inactive one, or other data PROTECTs / RESTRICTs the inactive rows.
+    """
+    with transaction.atomic():
+        release = _get_release(version, for_update=True)
+        if release.is_locked or release.deployed:
+            raise ValueError(f'Release "{version}" is locked — inactive rows can only be deleted before locking.')
+        _raise_if_active_rows_point_to_inactive(release)
+        if dry_run:
+            return count_inactive_rows(release)
+        return _delete_inactive_rows(release)
+
+
+def count_inactive_rows(release: Release) -> dict[str, int]:
+    """Number of inactive versioned rows stored under a release, per model label (empty models omitted)."""
+    counts = {}
+    for model in get_versioned_models_ordered():
+        # pylint: disable=W0212
+        if count := model._base_manager.filter(release=release, active=False).count():
+            counts[model._meta.label] = count
+    return counts
+
+
+def _raise_if_active_rows_point_to_inactive(release: Release) -> None:
+    blockers = [
+        f"{model._meta.label}.{field.name}"  # pylint: disable=W0212
+        for model in get_versioned_models()
+        for field in _references_to_versioned(model)
+        if model._base_manager.filter(  # pylint: disable=W0212
+            release=release, active=True, **{f"{field.name}__active": False}
+        ).exists()
+    ]
+    if blockers:
+        raise ValueError(
+            f'Release "{release.version}": active rows still point to inactive rows ({", ".join(blockers)}). '
+            f"Deactivate those rows too, or point them elsewhere, before deleting inactive rows."
+        )
+
+
+def _references_to_versioned(model: type[Model]) -> list[Any]:
+    """FK / one-to-one and plain many-to-many fields of a model that point to a versioned model."""
+    m2m = [f for f in _plain_m2m_fields(model) if issubclass(f.related_model, VersionedModel)]
+    return [*_versioned_fks(model), *m2m]
+
+
+def _delete_inactive_rows(release: Release) -> dict[str, int]:
+    deleted: dict[str, int] = {}
+    try:
+        for model in reversed(get_versioned_models_ordered()):
+            # objects keeps the lock guard; the cascade guards stay on too (no allow_release_deletion).
+            _, per_model = model.objects.filter(release=release, active=False).delete()
+            _merge_counts(deleted, per_model)
+    except (ProtectedError, RestrictedError) as exc:
+        blockers = sorted({obj._meta.label for obj in exc.args[1]})  # pylint: disable=W0212
+        raise ValueError(
+            f'Release "{release.version}": inactive rows are still referenced by {", ".join(blockers)}.'
+        ) from exc
+    except ValidationError as exc:
+        raise ValueError(" ".join(exc.messages)) from exc
+    return {label: count for label, count in deleted.items() if count}
 
 
 def find_cross_release_references() -> dict[str, list[Any]]:

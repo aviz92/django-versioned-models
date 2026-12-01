@@ -8,8 +8,10 @@ from django_versioned_models.mixins import DataStatus, VersionedModel
 from django_versioned_models.models import Release
 from django_versioned_models.services import (
     approve_release,
+    count_inactive_rows,
     count_release_rows,
     create_release,
+    delete_inactive_rows,
     delete_release,
     deploy_release,
     deprecate_release,
@@ -20,7 +22,7 @@ from django_versioned_models.services import (
     rename_release,
     unlock_release,
 )
-from tests.testapp.models import Category, CategoryNote, Part, Product, Supplier
+from tests.testapp.models import Category, CategoryNote, Part, PartSpec, Product, Supplier, Tag
 
 
 @pytest.mark.django_db
@@ -442,3 +444,92 @@ class TestCreateReleaseValidation:
         monkeypatch.setattr(services, "_clean_new_version", lambda version, label: version)
         with pytest.raises(ValueError, match="already exists"):
             rename_release(release.version, locked_release.version)
+
+
+@pytest.fixture(name="inactive_category")
+def fixture_inactive_category(release: Release) -> Category:
+    cat = Category.objects.create(name="Old", release=release)
+    cat.deactivate()
+    return cat
+
+
+@pytest.mark.django_db
+class TestDeleteInactiveRows:
+    def test_delete_inactive_rows_removes_only_inactive_rows(
+        self, release: Release, product: Product, inactive_category: Category
+    ) -> None:
+        deleted = delete_inactive_rows(release.version)
+        assert deleted == {"testapp.Category": 1}, f"Unexpected deleted counts: {deleted}"
+        assert not Category.objects.filter(pk=inactive_category.pk).exists(), "Inactive row must be deleted"
+        assert Product.objects.filter(pk=product.pk).exists(), "Active rows must be kept"
+        assert Category.objects.filter(pk=product.category_id).exists(), "Active rows must be kept"
+
+    def test_delete_inactive_rows_leaves_other_releases_untouched(
+        self, inactive_category: Category, other_release: Release
+    ) -> None:
+        other = Category.objects.create(name="Other old", release=other_release)
+        other.deactivate()
+        delete_inactive_rows(inactive_category.release.version)
+        assert Category.objects.filter(pk=other.pk).exists(), "Inactive rows of other releases must be kept"
+
+    def test_delete_inactive_rows_dry_run_deletes_nothing(self, inactive_category: Category) -> None:
+        planned = delete_inactive_rows(inactive_category.release.version, dry_run=True)
+        assert planned == {"testapp.Category": 1}, f"Unexpected planned counts: {planned}"
+        assert Category.objects.filter(pk=inactive_category.pk).exists(), "Dry run must delete nothing"
+
+    def test_delete_inactive_rows_no_inactive_rows_returns_empty(self, release: Release, product: Product) -> None:
+        assert not delete_inactive_rows(release.version), "Nothing to delete must return no counts"
+
+    def test_delete_inactive_rows_removes_m2m_links_of_deleted_rows(self, tagged_part: Part) -> None:
+        tagged_part.deactivate()
+        deleted = delete_inactive_rows(tagged_part.release.version)
+        assert deleted["testapp.Part"] == 1, f"Inactive part must be deleted: {deleted}"
+        assert Tag.objects.filter(release=tagged_part.release).count() == 2, "Active tags must be kept"
+
+    def test_delete_inactive_rows_missing_release_raises(self, db: None) -> None:
+        with pytest.raises(ValueError, match="does not exist"):
+            delete_inactive_rows("ghost")
+
+    @pytest.mark.parametrize("dry_run", [False, True])
+    def test_delete_inactive_rows_locked_release_raises(self, locked_release_with_data: Release, dry_run: bool) -> None:
+        with pytest.raises(ValueError, match="is locked"):
+            delete_inactive_rows(locked_release_with_data.version, dry_run=dry_run)
+        counts = count_inactive_rows(locked_release_with_data)
+        assert counts == {"testapp.Category": 1}, f"Locked release rows must be kept: {counts}"
+
+    def test_delete_inactive_rows_deployed_release_raises(self, locked_release_with_data: Release) -> None:
+        locked_release_with_data.deploy()
+        with pytest.raises(ValueError, match="is locked"):
+            delete_inactive_rows(locked_release_with_data.version)
+
+    def test_delete_inactive_rows_active_fk_to_inactive_row_raises(self, release: Release, product: Product) -> None:
+        product.category.deactivate()
+        with pytest.raises(ValueError, match="testapp.Product.category"):
+            delete_inactive_rows(release.version)
+        product.refresh_from_db()
+        assert product.category_id is not None, "Active row must keep its reference"
+
+    def test_delete_inactive_rows_active_cascade_child_raises(self, release: Release) -> None:
+        part = Part.objects.create(name="Bolt", release=release)
+        spec = PartSpec.objects.create(part=part, release=release)
+        part.deactivate()
+        with pytest.raises(ValueError, match="testapp.PartSpec.part"):
+            delete_inactive_rows(release.version)
+        assert PartSpec.objects.filter(pk=spec.pk).exists(), "Active CASCADE child must not be deleted"
+
+    def test_delete_inactive_rows_active_m2m_to_inactive_row_raises(self, tagged_part: Part) -> None:
+        tagged_part.tags.first().deactivate()
+        with pytest.raises(ValueError, match="testapp.Part.tags"):
+            delete_inactive_rows(tagged_part.release.version)
+        assert tagged_part.tags.count() == 2, "Active row must keep its many-to-many links"
+
+    def test_delete_inactive_rows_protected_rows_raises_and_rolls_back(
+        self, release: Release, inactive_category: Category
+    ) -> None:
+        old_part = Part.objects.create(name="Old part", release=release)
+        old_part.deactivate()
+        CategoryNote.objects.create(category=inactive_category, text="pinned")
+        with pytest.raises(ValueError, match="still referenced by testapp.CategoryNote"):
+            delete_inactive_rows(release.version)
+        assert Category.objects.filter(pk=inactive_category.pk).exists(), "Protected row must survive"
+        assert Part.objects.filter(pk=old_part.pk).exists(), "Rows deleted before the block must be rolled back"

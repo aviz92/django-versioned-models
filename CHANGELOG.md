@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [4.3.0] - 2026-12-01
+
+### Added
+- `delete_inactive_rows` management command and `delete_inactive_rows()` service — permanently delete the inactive (soft-deleted) rows of a release. Refused for locked or deployed releases, and while an active row of the release still points to an inactive one (FK, one-to-one or many-to-many), since deleting the target would clear, rewrite or cascade-delete the active row. Supports `--dry-run` and `--force`. `count_inactive_rows(release)` reports what would be deleted.
+
+---
+
 ## [4.2.0] - 2026-11-18
 
 ### Changed

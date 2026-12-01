@@ -279,6 +279,7 @@ Data migrations (`RunPython`) work on historical models without this library's c
 | `delete_release --release-version v1.1.0` | Permanently delete a release and all its rows, with interactive confirmation (blocked for deployed releases; branches of it are kept but lose their `based_on`, with a warning) |
 | `delete_release --release-version v1.1.0 --dry-run` | Show what would be deleted, without deleting |
 | `delete_release --release-version v1.1.0 --force` | Delete without prompt — for CI/automation |
+| `delete_inactive_rows --release-version v1.1.0` | Permanently delete the inactive rows of a release, with interactive confirmation (blocked for locked or deployed releases, and while an active row still points to an inactive one); `--dry-run` / `--force` as above |
 | `restore_releases dump.json` | Restore a full dump that contains locked or deployed releases (plain `loaddata` refuses it); rolled back if any reference crosses releases |
 | `check_release_isolation` | Read-only scan for references that cross releases; exits with an error if any are found (CI-friendly) |
 | `deprecate_release --release-version v1.0.0` | Soft-deprecate (data preserved, hidden by default) |
@@ -337,6 +338,7 @@ from django_versioned_models.services import (
     deploy_release,
     deprecate_release,
     rename_release,
+    delete_inactive_rows,
     delete_release,
     find_cross_release_references,
     get_versioned_models,

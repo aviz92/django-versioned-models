@@ -316,3 +316,57 @@ class TestDeleteReleaseCommand:
         assert "is the base of: v3.0.0" in out.getvalue(), "Must warn about branched releases"
         child = Release.objects.get(version="v3.0.0")
         assert child.based_on is None, "Child release must survive with based_on cleared"
+
+
+@pytest.fixture(name="release_with_inactive_row")
+def fixture_release_with_inactive_row(release: Release, category: Category) -> Release:
+    Category.objects.create(name="Old", release=release).deactivate()
+    return release
+
+
+class TestDeleteInactiveRowsCommand:
+    def test_deletes_with_force_flag(self, release_with_inactive_row: Release) -> None:
+        out = StringIO()
+        call_command("delete_inactive_rows", release_version=release_with_inactive_row.version, force=True, stdout=out)
+        assert not Category.objects.filter(active=False).exists(), "--force must delete the inactive rows"
+        assert Category.objects.filter(active=True).count() == 1, "Active rows must be kept"
+        assert "testapp.Category: 1" in out.getvalue(), "Output must list deleted counts per model"
+
+    def test_confirmation_correct_input_deletes(self, release_with_inactive_row: Release) -> None:
+        with patch("builtins.input", return_value=release_with_inactive_row.version):
+            call_command("delete_inactive_rows", release_version=release_with_inactive_row.version, stdout=StringIO())
+        assert not Category.objects.filter(active=False).exists(), "Confirmed delete must succeed"
+
+    def test_confirmation_wrong_input_raises(self, release_with_inactive_row: Release) -> None:
+        with patch("builtins.input", return_value="wrong-version"):
+            with pytest.raises(CommandError, match="Confirmation failed"):
+                call_command(
+                    "delete_inactive_rows", release_version=release_with_inactive_row.version, stdout=StringIO()
+                )
+        assert Category.objects.filter(active=False).exists(), "Failed confirmation must keep the rows"
+
+    def test_dry_run_deletes_nothing(self, release_with_inactive_row: Release) -> None:
+        out = StringIO()
+        call_command(
+            "delete_inactive_rows", release_version=release_with_inactive_row.version, dry_run=True, stdout=out
+        )
+        assert Category.objects.filter(active=False).exists(), "Dry run must keep the rows"
+        assert "Dry run" in out.getvalue(), "Dry run must say nothing was deleted"
+        assert "testapp.Category: 1" in out.getvalue(), "Dry run must list what would be deleted"
+
+    def test_nothing_to_delete_skips_prompt(self, release: Release, category: Category) -> None:
+        out = StringIO()
+        with patch("builtins.input") as prompt:
+            call_command("delete_inactive_rows", release_version=release.version, stdout=out)
+        prompt.assert_not_called()
+        assert "nothing to delete" in out.getvalue(), "Must say there is nothing to delete"
+
+    def test_locked_release_raises(self, locked_release_with_data: Release) -> None:
+        with pytest.raises(CommandError, match="is locked"):
+            call_command(
+                "delete_inactive_rows", release_version=locked_release_with_data.version, force=True, stdout=StringIO()
+            )
+
+    def test_release_not_found_raises(self, db: None) -> None:
+        with pytest.raises(CommandError, match="does not exist"):
+            call_command("delete_inactive_rows", release_version="ghost", force=True, stdout=StringIO())
