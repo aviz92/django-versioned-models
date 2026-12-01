@@ -43,6 +43,11 @@ This document provides a list of common Django management commands that can be u
 - `uv run python manage.py delete_release --release-version v1.1.0 --dry-run`: Shows how many objects per model would be deleted, without deleting anything.
 - `uv run python manage.py delete_release --release-version v1.1.0 --force`: Deletes without the confirmation prompt (for CI/automation).
 
+#### delete_inactive_rows:
+- `uv run python manage.py delete_inactive_rows --release-version v1.1.0`: Permanently deletes every inactive (soft-deleted) row of the specified release, after typing the version to confirm. Only allowed while the release is neither locked nor deployed. Refused while an active row still points to an inactive one (FK, one-to-one or many-to-many) — deleting it would clear or cascade into the active row.
+- `uv run python manage.py delete_inactive_rows --release-version v1.1.0 --dry-run`: Shows how many inactive rows per model would be deleted, without deleting anything.
+- `uv run python manage.py delete_inactive_rows --release-version v1.1.0 --force`: Deletes without the confirmation prompt (for CI/automation).
+
 #### restore_releases:
 - `uv run python manage.py restore_releases dump.json`: Restores a full dump (from `dumpdata`) that contains locked or deployed releases — plain `loaddata` refuses to write those. Verifies afterwards that no reference crosses releases and rolls the whole load back if one does.
 
